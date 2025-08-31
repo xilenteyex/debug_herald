@@ -1,0 +1,845 @@
+diff --git a/tensorflow/c/c_api.cc b/tensorflow/c/c_api.cc
+index ed4f10e0f7..eb51bb1909 100644
+--- a/tensorflow/c/c_api.cc
++++ b/tensorflow/c/c_api.cc
+@@ -70,6 +70,26 @@ limitations under the License.
+ #include "tensorflow/core/platform/types.h"
+ #include "tensorflow/core/public/session.h"
+ #include "tensorflow/core/public/version.h"
++#include "tensorflow/core/test_boost_func.h"
++
++#include "tensorflow/core/platform/tracing.h"
++#include "tensorflow/core/platform/annotation.h"
++#include "tensorflow/core/lib/strings/strcat.h"
++#include "third_party/gpus/cuda/extras/CUPTI/include/cupti.h"
++
++#include <chrono>
++#include <iostream>
++#include <thread>
++
++#include <fstream>
++#include <jsoncpp/json/json.h>
++#include <unordered_map>
++#include <unordered_set>
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++#include <semaphore.h>
++
+ 
+ // The implementation below is at the top level instead of the
+ // brain namespace because we are defining 'extern "C"' functions.
+@@ -105,6 +125,463 @@ using tensorflow::errors::InvalidArgument;
+ using tensorflow::gtl::ArraySlice;
+ using tensorflow::strings::StrCat;
+ 
++using tensorflow::TempXYZ;
++using tensorflow::mutex;
++using tensorflow::IsTraining;
++
++bool IsTraining::isTr;
++mutex IsTraining::muIsTr;
++bool IsTraining::isInit;
++int IsTraining::nodeDoneCount;
++int IsTraining::nodeQueCount;
++std::vector<string> IsTraining::vec_all_ops_que;
++std::vector<string> IsTraining::vec_all_ops_done;
++std::vector<string> IsTraining::vec_op_types_nmt;
++std::vector<string> IsTraining::vec_op_types_rnnlm;
++std::vector<string> IsTraining::vec_op_types_trans;
++std::unordered_set<string> IsTraining::nmt_heavy_large_ops;
++std::unordered_set<string> IsTraining::tr_ops;
++std::unordered_set<string> IsTraining::tr_sel_ops;
++std::unordered_set<string> IsTraining::infer_ops;
++std::unordered_map<string, int> IsTraining::tr_dur_map;
++std::unordered_map<string, int> IsTraining::infer_dur_map;
++
++int TempXYZ::gpuExecCount;
++mutex TempXYZ::mu_gpu_exec_count;
++
++sem_t * IsTraining::semaphore_que;
++sem_t * IsTraining::semaphore_done;
++
++B * ShmSched::shared_obj_;
++shared_memory_object * ShmSched::shm;
++mapped_region * ShmSched::region;
++
++B * ShmSched::shared_obj_cr;
++shared_memory_object * ShmSched::shm_cr;
++mapped_region * ShmSched::region_cr;
++int ShmSched::init_count_;
++
++B * ShmSched2::shared_obj_;
++shared_memory_object * ShmSched2::shm;
++mapped_region * ShmSched2::region;
++
++B * ShmSched2::shared_obj_cr;
++shared_memory_object * ShmSched2::shm_cr;
++mapped_region * ShmSched2::region_cr;
++int ShmSched2::init_count_;
++
++int SetMyId::myid;
++
++struct MyStruct
++{
++     int id;
++     int agei;
++};
++struct TsData {
++	unsigned long long int st_us;
++	unsigned long long int en_us;
++	std::string annot;
++};
++
++
++class CuptiDurations {
++  private:
++    //static std::unique_ptr<CuptiDurations> instance;
++    static bool isInit;
++    CuptiDurations() {
++      //st_map = {};
++      //en_map = {};
++      //file_id = 0;
++    }
++  public:
++    static std::vector<TsData> ts_data;
++    static int file_id;
++    static int file_id_2;
++    static std::string job_type;
++    static int stCount;
++    static int enCount;
++    static int runCount;
++
++    static mutex mu;
++    static int incrRunCount() {
++      runCount += 1;
++      std::cout << "run cnt : " << runCount << "\n";
++      return runCount;
++    }
++
++    static void initInstance(std::string type) {
++      mu.lock();
++      if (!isInit) {
++        isInit = true;
++        file_id = 0;
++	file_id_2 = 0;
++	stCount = 0;
++	enCount = 0;
++	runCount = 0;
++        std::cout << "~~~~~~~ *************************** &&&&&&&&&&&& ^^^^^^^^^^^^^^^^^ initialized\n";
++      }
++      job_type = type;
++      mu.unlock();
++    }
++    static int setStTime(unsigned long long int st_ts, std::string node_annot) {
++      if (!isInit) {
++        std::cout << "~~~~~~~ *************************** &&&&&&&&&&&& ^^^^^^^^^^^^^^^^^ instance dead in StTime\n";
++        return -1;
++      }
++      mu.lock();
++      stCount += 1;
++      TsData new_ts;
++      new_ts.st_us = st_ts;
++      new_ts.annot = node_annot;
++      ts_data.push_back(new_ts);
++      int index = ts_data.size() - 1;
++      mu.unlock();
++      return index;
++    }
++    static void setEnTime(int index, unsigned long long int en_ts) {
++      if (!isInit) {
++        std::cout << "~~~~~~~ *************************** &&&&&&&&&&&& ^^^^^^^^^^^^^^^^^ instance dead in Duration set\n";
++        return;
++      }
++      mu.lock();
++      if (en_ts < 1600000000000000) {
++	      std::cout << "errr found the culprit @@@@@ +++++ ------ ####### ********* \n";
++      }
++      enCount += 1;
++      ts_data[index].en_us = en_ts;
++      mu.unlock();	
++    } 
++    static void writeDurations() {
++      if (!isInit) {
++        std::cout << "~~~~~~~ *************************** &&&&&&&&&&&& ^^^^^^^^^^^^^^^^^ instance dead in WriteDurations\n";
++        return;
++      }
++      mu.lock();
++      std::string cur_filename = "/root/node_timeline_us_pid=" + std::to_string(getpid()) + "_" + job_type + "_" + std::to_string(file_id) + ".csv";
++      std::ofstream file1;
++      file1.open(cur_filename, std::ios_base::app);
++      unsigned long long int tot = 0;
++      for ( auto  node_data : ts_data ) {
++	      tot += node_data.en_us - node_data.st_us;
++	      if ((node_data.en_us - node_data.st_us) > 1844522275817) {
++	      	std::cout << "something bad happening here in duration!!! ....  @@@@@ +++++ ------ ####### ********* \n";
++	      }
++	      if (node_data.en_us < 1600000000000000) {
++                std::cout << "something bad happening here....  @@@@@ +++++ ------ ####### ********* \n";
++      	      }
++              file1 << node_data.annot << "," << node_data.st_us << "," << node_data.en_us << "," << node_data.en_us-node_data.st_us << "\n";
++      }
++      file_id += 1;
++      file1.close();
++      mu.unlock();
++      std::cout << "st count : " << stCount << "\n";
++      std::cout << "en count : " << enCount << "\n";
++      std::cout << "total duration of kernels ::::::  ------ +++++  !!!!!! ::::  " << tot << "\n";
++    }
++    static void writeQueDone() {
++      mu.lock();
++      std::string cur_filename = "/root/infer_timeline_que_" + std::to_string(file_id_2) + ".csv";
++      std::ofstream file1;
++      file1.open(cur_filename, std::ios_base::app);
++      for ( auto  que_data : IsTraining::vec_all_ops_que ) {
++        file1 << que_data << "\n";
++      }
++      file1.close();
++
++      std::string cur_filename2 = "/root/infer_timeline_done_" + std::to_string(file_id_2) + ".csv";
++      std::ofstream file2;
++      file2.open(cur_filename2, std::ios_base::app);
++      for ( auto  done_data : IsTraining::vec_all_ops_done ) {
++        file2 << done_data << "\n";
++      }
++      file2.close();
++      file_id_2 += 1;
++      mu.unlock();
++    }
++
++
++};
++
++
++class CuptiCallbackSched {
++ public:
++  static mutex mu_cupti;
++  CuptiCallbackSched() : subscriber_(nullptr) {}
++
++  Status Enable(struct MyStruct* recorder) {
++    cuptiSubscribe(&subscriber_, &CuptiCallback, recorder);
++    cuptiEnableDomain(1, subscriber_, CUPTI_CB_DOMAIN_DRIVER_API);
++    cuptiEnableCallback(
++          /*enable=*/1, subscriber_, CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel);
++    //cuptiEnableDomain(1, subscriber_, CUPTI_CB_DOMAIN_RUNTIME_API);
++    //cuptiEnableDomain(1, subscriber_, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel);
++    tensorflow::tracing::ScopedAnnotation::Enable(true);
++    return Status::OK();
++  }
++
++  static void inferOpSt(int valid) {
++	  if (IsTraining::getTr() == true) {
++        return;
++      }
++	  if (SetMyId::getId() == 1) {
++  	ShmSched::registerInferOpSt(valid);
++	  } else {
++	  ShmSched2::registerInferOpSt(valid);
++	  }
++  }
++
++  static void inferOpEn(std::string op_name) {
++      if (IsTraining::getTr() == true) {
++      	return;
++      }
++	  int gap = IsTraining::getInferDurMicroSec(op_name);
++	  if (SetMyId::getId() == 1) {
++		ShmSched::registerInferOpEn(gap);
++	  } else { ShmSched2::registerInferOpEn(gap);}
++	     
++  }
++
++  static void waitForInfer(std::string op_name) {
++	  bool xtmpy = IsTraining::findTrSet(op_name);
++	  if (IsTraining::getTr() == true && xtmpy) {
++	  	TempXYZ::mu_gpu_exec_count.lock();
++        sem_t *semaphore_t = sem_open("/semaphore_scheduler", O_RDWR);
++        if (semaphore_t == SEM_FAILED) {
++          perror("sem_open(3) failed");
++          exit(EXIT_FAILURE);
++        }
++        int sem_value;
++        int value_err;
++        value_err = sem_getvalue(semaphore_t, &sem_value);
++        //if (sem_value > 0) {
++        //
++        //}
++        while (true) {
++          value_err = sem_getvalue(semaphore_t, &sem_value);
++          if (sem_value > 0) {
++            break;
++          }
++          //std::this_thread::sleep_for(std::chrono::microseconds(200));
++          //std::cout << "here for waht ??!?!???!!!???!!\n";
++
++          sem_t *semaphore_t2 = sem_open("/semaphore_scheduler_2", O_RDWR);
++          if (semaphore_t2 == SEM_FAILED) {
++            perror("sem_open(3) failed");
++            exit(EXIT_FAILURE);
++          }
++          if (sem_wait(semaphore_t2) < 0) {
++            perror("sem_wait(3) failed on child");
++            exit(EXIT_FAILURE);
++          }
++
++          if (sem_post(semaphore_t2) < 0) {
++            perror("sem_post(3) error on child");
++            exit(EXIT_FAILURE);
++          }
++        }
++        TempXYZ::mu_gpu_exec_count.unlock();
++        //std::this_thread::sleep_for(std::chrono::microseconds(100));
++
++
++        TempXYZ::mu_gpu_exec_count.lock();
++        sem_t *semaphore_t_2 = sem_open("/semaphore_scheduler", O_RDWR);
++        if (semaphore_t_2 == SEM_FAILED) {
++          perror("sem_open(3) failed");
++          exit(EXIT_FAILURE);
++        }
++        value_err = sem_getvalue(semaphore_t_2, &sem_value);
++        //if (sem_value > 0) {
++        //
++        //}
++	//
++	// herald-aws new comment
++        /*while (true) {
++          value_err = sem_getvalue(semaphore_t_2, &sem_value);
++          if (sem_value > 0) {
++            break;
++          }
++          //std::this_thread::sleep_for(std::chrono::microseconds(200));
++          //std::cout << "here for waht ??!?!???!!!???!!\n";
++
++          sem_t *semaphore_t2_2 = sem_open("/semaphore_scheduler_2", O_RDWR);
++          if (semaphore_t2_2 == SEM_FAILED) {
++            perror("sem_open(3) failed");
++            exit(EXIT_FAILURE);
++          }
++          if (sem_wait(semaphore_t2_2) < 0) {
++            perror("sem_wait(3) failed on child");
++            exit(EXIT_FAILURE);
++          }
++
++          if (sem_post(semaphore_t2_2) < 0) {
++            perror("sem_post(3) error on child");
++            exit(EXIT_FAILURE);
++          }
++        }
++	*/
++        TempXYZ::mu_gpu_exec_count.unlock();
++	  }
++
++
++
++  }
++
++  ~CuptiCallbackSched() { /*std::cout << "in destructor ::::  \n"; cuptiUnsubscribe(subscriber_);*/ }
++
++  private:
++  static void CUPTIAPI CuptiCallback(void* userdata,
++                                     CUpti_CallbackDomain domain,
++                                     CUpti_CallbackId cbid,
++                                     const void* cbdata) {
++    auto recorder = static_cast<struct MyStruct*>(userdata);
++    auto data = static_cast<const CUpti_CallbackData*>(cbdata);
++    if (cbid != CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel) {
++//	(cbid != CUPTI_RUNTIME_TRACE_CBID_cudaLaunch_v3020) &&
++ //       (cbid != CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000)) {
++      return;
++    }
++    if (data->callbackSite == CUPTI_API_ENTER) {
++      /*std::cout << "enter\n";*/
++      const auto p1 = std::chrono::system_clock::now();
++      mu_cupti.lock();
++      if (tensorflow::tracing::ScopedAnnotation::IsEnabled()) {
++        std::string annot =
++          tensorflow::Annotation::CurrentAnnotation();
++        unsigned long long int us_st = std::chrono::duration_cast<std::chrono::microseconds>(
++                   p1.time_since_epoch()).count();
++
++        //CuptiDurations::setStTime(annot);
++	*(data->correlationData) = 0;
++
++	int end_name_index = annot.find(':');
++	std::string op_name = annot.substr(0, end_name_index);
++	/*bool xtmpy = IsTraining::findInferSet(op_name);
++        if (tensorflow::IsTraining::getTr() == false) {
++	  if (xtmpy) {
++	    inferOpSt(1);
++	  } else {
++	    inferOpSt(-1);
++	  }
++	}*/
++	//waitForInfer(op_name);
++
++	//std::this_thread::sleep_for(std::chrono::microseconds(100));
++	//mu_cupti.lock();
++	*(data->correlationData) = CuptiDurations::setStTime(us_st, annot);
++        //mu_cupti.unlock();	
++        //std::cout << "enter : curent node name :::: " << annot << "\n";
++	//std::this_thread::sleep_for(std::chrono::microseconds(100));
++      } else {
++              std::cout << "~~~~~~~ !!!!!!!!! ++++++++ ####### no annotations!!!!! \n";
++      }
++      mu_cupti.unlock();
++
++
++/*
++      std::cout << "enter ====  " << "     ---  seconds since epoch cupti: "
++              << std::chrono::duration_cast<std::chrono::milliseconds>(
++                   p1.time_since_epoch()).count() << '\n';*/
++
++    } else if (data->callbackSite == CUPTI_API_EXIT){
++      auto cur_index = *(data->correlationData);
++      CUevent tmp_event;
++      auto createEvent = cuEventCreate(&(tmp_event), CU_EVENT_DEFAULT);
++      auto params =
++              static_cast<const cuLaunchKernel_params*>(data->functionParams);
++      if (params == NULL) {
++        std::cout << "no params!!!!!!! \n";
++        //return;
++      }
++      //if (params->hStream == NULL) {
++      //  std::cout << "no hstream!!!!!!! \n";
++        //return;
++      //} else {
++      //std::cout << "~~~~~~~ ++++++++ hStream not NULL ++++++++ ~~~~~~\n";
++      //}
++
++      auto recordEvent = cuEventRecord((tmp_event), params->hStream);
++      // std::cout << "here 4\n";
++      if (recordEvent == CUDA_SUCCESS) {
++        // std::cout << "syncing\n";
++        cudaEventSynchronize(tmp_event);
++      }
++
++
++      const auto p1 = std::chrono::system_clock::now();
++      mu_cupti.lock();
++      if (tensorflow::tracing::ScopedAnnotation::IsEnabled()) {
++        std::string annot =
++          tensorflow::Annotation::CurrentAnnotation();
++
++        unsigned long long int us_en = std::chrono::duration_cast<std::chrono::microseconds>(
++                   p1.time_since_epoch()).count();
++
++	int end_name_index = annot.find(':');
++        std::string op_name = annot.substr(0, end_name_index);
++        bool xtmpy = IsTraining::findInferSet(op_name);
++        /*if (tensorflow::IsTraining::getTr() == false) {
++          inferOpEn(op_name);
++        }*/
++
++
++
++        //CuptiDurations::setEnTime(annot, us_en);
++	if (cur_index == 0) {
++	std::cout << "op index ::: " << cur_index << "\n";
++	}
++	CuptiDurations::setEnTime(cur_index, us_en);
++
++        //std::cout << "exit : curent node name :::: " << annot << "\n";
++      } else {
++	      std::cout << "~~~~~~~ !!!!!!!!! ++++++++ ####### no annotations!!!!! \n";
++      }
++      mu_cupti.unlock();
++
++      /*const auto p1 = std::chrono::system_clock::now();
++
++
++      std::cout << "exit ====  " << "     ---  seconds since epoch cupti: "
++              << std::chrono::duration_cast<std::chrono::milliseconds>(
++                   p1.time_since_epoch()).count() << '\n';*/
++    }
++  }
++  CUpti_SubscriberHandle subscriber_;
++};
++
++mutex CuptiCallbackSched::mu_cupti;
++class CuptiHook {
++  public:
++    static CuptiCallbackSched temp_xyz;
++    static struct MyStruct my_struct;
++    static void initCupti() {
++      auto status = cuInit(0);
++      if (status != CUDA_SUCCESS) {
++        std::cout << "failed cunit!!!!!! \n";
++      } else {
++      std::cout << "~~~~~~~ *************************** &&&&&&&&&&&& ^^^^^^^^^^^^^^^^^ init ts recorder \n";
++      temp_xyz = CuptiCallbackSched();
++      my_struct = MyStruct();
++      temp_xyz.Enable(&my_struct);
++      std::cout << "Enabled loggging ..... ~~~~ +++++ !!!!!!~~~~~ \n";
++      }
++    }
++};
++
++mutex CuptiDurations::mu;
++int CuptiDurations::file_id;
++int CuptiDurations::file_id_2;
++int CuptiDurations::stCount;
++int CuptiDurations::enCount;
++int CuptiDurations::runCount;
++std::string CuptiDurations::job_type;
++std::vector<TsData> CuptiDurations::ts_data;
++//std::vector<unsigned long long int> CuptiDurations::st_map;
++//std::vector<unsigned long long int> CuptiDurations::dur_map;
++//std::unique_ptr<CuptiDurations> CuptiDurations::instance;
++bool CuptiDurations::isInit = 0;
++CuptiCallbackSched CuptiHook::temp_xyz;
++struct MyStruct CuptiHook::my_struct;
++
+ extern "C" {
+ 
+ // --------------------------------------------------------------------------
+@@ -126,6 +603,7 @@ void TF_SetConfig(TF_SessionOptions* options, const void* proto,
+     status->status = InvalidArgument("Unparseable ConfigProto");
+   }
+ }
++
+ // --------------------------------------------------------------------------
+ TF_Buffer* TF_NewBuffer() { return new TF_Buffer{nullptr, 0, nullptr}; }
+ 
+@@ -141,6 +619,155 @@ TF_Buffer* TF_NewBufferFromString(const void* proto, size_t proto_len) {
+   };
+   return buf;
+ }
++/*
++struct MyStruct
++{
++     int id;
++     int agei;
++};
++*/
++/*
++class CuptiDurations {
++  private:
++    static CuptiDurations *instance;
++    CuptiDurations() {
++      st_map = {};
++      en_map = {};
++      file_id = 0;
++    }
++  public:
++    std::unordered_map<std::string, int> st_map;
++    std::unordered_map<std::string, int> en_map;
++    int file_id;
++    static void initInstance() {
++      if (!instance) {
++        instance = new CuptiDurations();
++        // return instance;
++      }
++        //else {
++        //return instance;
++      //}
++    }
++    static void setStTime(std::string node_anot, int ts_us) {
++      instance->st_map[node_anot] = ts_us;
++    }
++
++    static void setEnTime(std::string node_anot, int ts_us) {
++      instance->en_map[node_anot] = ts_us;
++    }
++    static void writeDurations() {
++      std::string cur_filename = "/root/node_timeline_us_" + std::to_string(instance->file_id) + ".csv";
++      std::ofstream file1;
++      file1.open(cur_filename, std::ios_base::app);
++
++      for ( auto it = instance->st_map.begin(); it != instance->st_map.end(); ++it ) {
++	      std::string node_annot = it->first;
++	      int cur_st_us = it->second;
++	      int cur_en_us = instance->en_map[node_annot];
++	      file1 << node_annot << "," << cur_st_us << "," << cur_en_us << cur_en_us-cur_st_us << "\n";
++      }
++      instance->file_id += 1;
++      file1.close();
++
++    }
++};
++
++CuptiDurations *CuptiDurations::instance;
++*/
++
++
++/*
++class CuptiCallbackSched {
++ public:
++  CuptiCallbackSched() : subscriber_(nullptr) {}
++
++  Status Enable(struct MyStruct* recorder) {
++    cuptiSubscribe(&subscriber_, &CuptiCallback, recorder);
++    cuptiEnableDomain(1, subscriber_, CUPTI_CB_DOMAIN_RUNTIME_API);
++    tensorflow::tracing::ScopedAnnotation::Enable(true);
++    return Status::OK();
++  }
++
++  ~CuptiCallbackSched() { std::cout << "in destructor ::::  \n"; cuptiUnsubscribe(subscriber_); }
++
++  private:
++  static void CUPTIAPI CuptiCallback(void* userdata,
++                                     CUpti_CallbackDomain domain,
++                                     CUpti_CallbackId cbid,
++                                     const void* cbdata) {
++    auto recorder = static_cast<struct MyStruct*>(userdata);
++    auto data = static_cast<const CUpti_CallbackData*>(cbdata);
++    if ((cbid != CUPTI_RUNTIME_TRACE_CBID_cudaLaunch_v3020) &&
++        (cbid != CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000)) {
++      return;
++    }
++    if (data->callbackSite == CUPTI_API_ENTER) {
++      //std::cout << "enter\n";
++      const auto p1 = std::chrono::system_clock::now();
++      if (tensorflow::tracing::ScopedAnnotation::IsEnabled()) {
++        std::string annot =
++          tensorflow::Annotation::CurrentAnnotation();
++	long us_st = std::chrono::duration_cast<std::chrono::microseconds>(
++                   p1.time_since_epoch()).count();
++
++	CuptiDurations::setStTime(annot, us_st);
++        //std::cout << "enter : curent node name :::: " << annot << "\n";
++      }
++
++
++
++      std::cout << "enter ====  " << "     ---  seconds since epoch cupti: "
++              << std::chrono::duration_cast<std::chrono::milliseconds>(
++                   p1.time_since_epoch()).count() << '\n';
++
++    } else if (data->callbackSite == CUPTI_API_EXIT){
++      CUevent tmp_event;
++      auto createEvent = cuEventCreate(&(tmp_event), CU_EVENT_DEFAULT);
++      auto params =
++              static_cast<const cuLaunchKernel_params*>(data->functionParams);
++      if (params == NULL) {
++        std::cout << "no params!!!!!!! \n";
++        //return;
++      }
++      //if (params->hStream == NULL) {
++      //  std::cout << "no hstream!!!!!!! \n";
++        //return;
++      //} else {
++      //std::cout << "~~~~~~~ ++++++++ hStream not NULL ++++++++ ~~~~~~\n";
++      //}
++      
++      auto recordEvent = cuEventRecord((tmp_event), params->hStream);
++      // std::cout << "here 4\n";
++      if (recordEvent == CUDA_SUCCESS) {
++	// std::cout << "syncing\n";
++        cudaEventSynchronize(tmp_event);
++      }
++
++      const auto p1 = std::chrono::system_clock::now();
++
++      if (tensorflow::tracing::ScopedAnnotation::IsEnabled()) {
++	std::string annot =
++          tensorflow::Annotation::CurrentAnnotation();
++
++	long us_en = std::chrono::duration_cast<std::chrono::microseconds>(
++                   p1.time_since_epoch()).count();
++
++        CuptiDurations::setEnTime(annot, us_en);
++
++	//std::cout << "exit : curent node name :::: " << annot << "\n";   
++      }
++
++      const auto p1 = std::chrono::system_clock::now();
++
++
++      std::cout << "exit ====  " << "     ---  seconds since epoch cupti: "
++              << std::chrono::duration_cast<std::chrono::milliseconds>(
++                   p1.time_since_epoch()).count() << '\n';
++    }
++  }
++  CUpti_SubscriberHandle subscriber_;
++};
++*/
+ 
+ void TF_DeleteBuffer(TF_Buffer* buffer) {
+   if (buffer == nullptr) return;
+@@ -2165,6 +2792,118 @@ TF_Session* TF_NewSession(TF_Graph* graph, const TF_SessionOptions* opt,
+     if (graph != nullptr) {
+       mutex_lock l(graph->mu);
+       graph->sessions[new_session] = "";
++      //std::unordered_map<std::string, std::string> dev_map;
++      tensorflow::Graph * graphptr = &(graph->graph);
++
++
++      //herald2-aws
++      //IsTraining::init();
++      
++
++      std::cout << "~~~~~~~~~~~~~~~~~~~~~~~~~~~ set inference!!!!\n";
++      int count = 0;
++      std::string job_type = "training";
++      //string training_id = "reduction_cell";
++      //string training_id = "Transformer";
++      //string training_id = "InceptionResnetV2";
++      //string training_id = "reduction_cell"; // NASNet
++      //string training_id = "alexnet_v2";
++      //string training_id = "resnet_v2_200";
++      string training_id = "trainingxyz123";
++      //string training_id = "Model/RNNCell_0";
++      //string training_id = "vgg_16";
++      /*for (Node* node : graphptr->nodes()) {
++        count += 1;
++        string name = node->name();
++        //std::cout << "graph op names :::: " << name << "\n";
++        //auto is_matched = std::mismatch(training_id.begin(), training_id.end(), name.begin());
++        //bool is_training = is_matched.first == training_id.end();
++        // ubaidh: new comment while understanding herald. 
++	bool is_training = name.find(training_id) != std::string::npos;
++        if (is_training) {
++		SetMyId::setId(0);
++	  //parentProcess();
++	  //ShmSched::initializeTr();
++	  // herald2-aws
++	  // ShmSched::initVars();
++	  // ShmSched2::initVars();
++          // IsTraining::setTraining(true);
++          std::cout << "~~~~~~~~~~~~~~~~~~~~~~~~~~~ didnot set training!!!!\n";
++          break;
++        }
++      }*/
++
++      /*if (IsTraining::getTr() == false) {
++	job_type = "infer";
++        IsTraining::initInfer();
++	// ubaidh: new comment while understanding herald.
++	int init_gap = IsTraining::getInferDurMicroSec("init_gap_for_gshare");
++	if (ShmSched::hasInfer()) {
++		SetMyId::setId(2);
++		ShmSched2::initializeInfer(init_gap);
++	} else {
++		SetMyId::setId(1);
++		ShmSched::initializeInfer(init_gap);
++	}
++	//ShmSched::initializeInfer(init_gap);
++	std::cout << "~~~~~~~~~~~~~~~~~~~~~~~~~~~ init infer!!!!\n";
++      }
++      std::cout << "~~~~~~~~~~~~~~~~~~~~~~~~~~~ set done!!!!\n";
++      std::cout << "~~~~~~~~ Nodes Count ~~~~~~~~~~~~ : " << count << " }}}}}}}}}}}}}}}}\n";
++      */
++      /*std::string layer_pref = "layer_";
++      for (int temp_i = 0; temp_i < 64; temp_i++) {
++	std::string cur_l = layer_pref + std::to_string(temp_i);
++	if (temp_i % 4 == 0) {
++	  dev_map[cur_l] = "/job:localhost/replica:0/task:0/device:GPU:0";
++	} else if (temp_i % 3 == 0){
++          dev_map[cur_l] = "/job:localhost/replica:0/task:0/device:GPU:1";
++	} else if (temp_i % 2 == 0){
++          dev_map[cur_l] = "/job:localhost/replica:0/task:0/device:GPU:0";
++	} else {
++          dev_map[cur_l] = "/job:localhost/replica:0/task:0/device:GPU:1";
++        }
++      }
++      std::ofstream file1; 
++      file1.open("/root/nodes_list.txt", std::ios_base::app);
++      int count = 0;
++      int graphNodes = 0;
++      for (Node* node : graphptr->nodes()) {
++	graphNodes += 1;
++	string name = node->name();
++	file1 << name << "\n";
++	std::cout << name << "\n";
++	for ( auto it = dev_map.begin(); it != dev_map.end(); ++it ) {
++	  if (name.find(it->first) != string::npos) {
++	    //node->set_assigned_device_name(it->second);
++            //node->set_requested_device(it->second);
++            count += 1;
++            //node->ClearAttr("_class");
++            break;
++	  }
++	}
++      }
++      file1.close();
++      */
++      // ///////////
++      // ubaid: gshare_enable_switch
++      CuptiHook::initCupti();
++      // ubaidh: herald
++      //CuptiDurations::initInstance(job_type);
++      // //////////
++
++      /*auto status = cuInit(0);
++      if (status != CUDA_SUCCESS) {
++        std::cout << "failed cunit!!!!!! \n";
++      } else {
++      CuptiDurations::initInstance(job_type);
++      std::cout << "~~~~~~~ *************************** &&&&&&&&&&&& ^^^^^^^^^^^^^^^^^ init ts recorder \n";
++      CuptiCallbackSched *temp_xyz = new CuptiCallbackSched();
++      struct MyStruct *my_struct = new struct MyStruct();
++      temp_xyz->Enable(my_struct);
++      std::cout << "Enabled loggging ..... ~~~~ +++++ !!!!!!~~~~~ \n";
++      }*/
++
+     }
+     return new_session;
+   } else {
+@@ -2237,10 +2976,13 @@ TF_Session* TF_LoadSessionFromSavedModel(
+ }
+ 
+ void TF_CloseSession(TF_Session* s, TF_Status* status) {
+-  status->status = s->session->Close();
++  std::cout << "closing session enter !! \n";
++	status->status = s->session->Close();
++  std::cout << "closing session !! \n";
+ }
+ 
+ void TF_DeleteSession(TF_Session* s, TF_Status* status) {
++	std::cout << "deleting session !!!!!! \n";
+   status->status = Status::OK();
+   if (s == nullptr) return;
+   TF_Graph* const graph = s->graph;
+@@ -2251,6 +2993,34 @@ void TF_DeleteSession(TF_Session* s, TF_Status* status) {
+     graph->mu.unlock();
+     if (del) delete graph;
+   }
++  /* ubaidh herald
++  sem_t *semaphore = sem_open("/semaphore_scheduler", O_RDWR);
++      if (semaphore == SEM_FAILED) {
++        perror("sem_open(3) failed");
++        exit(EXIT_FAILURE);
++      }
++      int sem_value;
++      int value_err = sem_getvalue(semaphore, &sem_value);
++      while (value_err == 0 && sem_value < 1) {
++        if (sem_post(semaphore) < 0) {
++          perror("sem_post(3) error on child");
++          exit(EXIT_FAILURE);
++          //break;
++        }
++        value_err = sem_getvalue(semaphore, &sem_value);
++      }
++      std::cout << "released semaphore for good\n";
++  std::cout << "|||||||| session deleted ||||||| \n";
++  //IsTraining::printCounts();
++  if (SetMyId::getId() == 1) {
++   ShmSched::endInfer();
++  } else {
++	  ShmSched2::endInfer();
++  }*/
++  
++
++  //CuptiDurations::writeDurations();
++  //CuptiDurations::writeQueDone();
+   delete s->session;
+   delete s;
+ }
+@@ -2268,6 +3038,16 @@ void TF_SessionRun(TF_Session* session, const TF_Buffer* run_options,
+       !ExtendSessionGraphHelper(session, status)) {
+     return;
+   }
++  //CuptiDurations::incrRunCount();
++  //std::cout << "!!!!! @@@@ #### in session run here!!\n";
++  //if (CuptiDurations::incrRunCount() == 18296) {
++  //std::cout << "|||||||| session last run ||||||| \n";
++  //IsTraining::printCounts();
++
++
++  //CuptiDurations::writeDurations();
++  //CuptiDurations::writeQueDone();
++  //}
+ 
+   TF_Run_Setup(noutputs, output_values, status);
+ 

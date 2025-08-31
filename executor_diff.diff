@@ -1,0 +1,423 @@
+diff --git a/tensorflow/core/common_runtime/executor.cc b/tensorflow/core/common_runtime/executor.cc
+index da2954a1c6..b221939716 100644
+--- a/tensorflow/core/common_runtime/executor.cc
++++ b/tensorflow/core/common_runtime/executor.cc
+@@ -71,6 +71,65 @@ limitations under the License.
+ #include "tensorflow/core/profiler/internal/traceme_recorder.h"
+ #include "tensorflow/core/profiler/lib/traceme.h"
+ #include "tensorflow/core/util/tensor_slice_reader_cache.h"
++#include "tensorflow/core/test_boost_func.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <fcntl.h>
++#include <semaphore.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++
++#include <chrono>
++#include <iostream>
++#include <unordered_set>
++#include <thread>
++using tensorflow::IsTraining;
++
++int tensorflow::TempXYZ::gpuExecCount;
++tensorflow::mutex tensorflow::TempXYZ::mu_gpu_exec_count;
++
++bool IsTraining::isInit;
++int IsTraining::nodeDoneCount;
++int IsTraining::nodeQueCount;
++std::vector<std::string> IsTraining::vec_all_ops_que;
++std::vector<std::string> IsTraining::vec_all_ops_done;
++std::vector<std::string> IsTraining::vec_op_types_nmt;
++std::vector<std::string> IsTraining::vec_op_types_rnnlm;
++std::vector<std::string> IsTraining::vec_op_types_trans;
++std::unordered_set<std::string> IsTraining::nmt_heavy_large_ops;
++std::unordered_set<std::string> IsTraining::tr_ops;
++std::unordered_set<std::string> IsTraining::tr_sel_ops;
++std::unordered_map<std::string, int> IsTraining::tr_dur_map;
++std::unordered_map<std::string, int> IsTraining::infer_dur_map;
++std::unordered_set<std::string> IsTraining::infer_ops;
++sem_t * IsTraining::semaphore_que;
++sem_t * IsTraining::semaphore_done;
++
++B * ShmSched::shared_obj_;
++shared_memory_object * ShmSched::shm;
++mapped_region * ShmSched::region;
++
++B * ShmSched::shared_obj_cr;
++shared_memory_object * ShmSched::shm_cr;
++mapped_region * ShmSched::region_cr;
++int ShmSched::init_count_;
++
++
++B * ShmSched2::shared_obj_;
++shared_memory_object * ShmSched2::shm;
++mapped_region * ShmSched2::region;
++
++B * ShmSched2::shared_obj_cr;
++shared_memory_object * ShmSched2::shm_cr;
++mapped_region * ShmSched2::region_cr;
++int ShmSched2::init_count_;
++
++int SetMyId::myid;
++
++bool tensorflow::IsTraining::isTr;
++tensorflow::mutex tensorflow::IsTraining::muIsTr;
+ 
+ namespace tensorflow {
+ namespace {
+@@ -2212,6 +2271,54 @@ bool ExecutorState::NodeDone(const Status& s, const Node* node,
+                              const TaggedNodeSeq& ready,
+                              NodeExecStatsInterface* stats,
+                              TaggedNodeReadyQueue* inline_ready) {
++
++  /*bool xtmpy = tensorflow::IsTraining::find(node->type_string());
++  if (tensorflow::IsTraining::getTr() == false) {
++    tensorflow::TempXYZ::decrGPUExecCount();
++    if (tensorflow::TempXYZ::gpuExecCount < 1) {
++      std::cout << "---noothing queued!!!!\n";
++      sem_t *semaphore = sem_open("/semaphore_scheduler", O_RDWR);
++      if (semaphore == SEM_FAILED) {
++        perror("sem_open(3) failed");
++        exit(EXIT_FAILURE);
++      }
++      int sem_value;
++      int value_err = sem_getvalue(semaphore, &sem_value);
++      while (value_err == 0 && sem_value < 1) {
++        if (sem_post(semaphore) < 0) {
++          perror("sem_post(3) error on child");
++          exit(EXIT_FAILURE);
++          break;
++        }
++        value_err = sem_getvalue(semaphore, &sem_value);
++      }
++      if (value_err != 0) {
++        perror("sem_getvalue(3) failed on child");
++        exit(EXIT_FAILURE);
++      }
++
++      sem_t *semaphore2 = sem_open("/semaphore_scheduler_2", O_RDWR);
++      if (semaphore2 == SEM_FAILED) {
++        perror("sem_open(3) failed");
++        exit(EXIT_FAILURE);
++      }
++      int sem_value2;
++      int value_err2 = sem_getvalue(semaphore2, &sem_value2);
++      while (value_err2 == 0 && sem_value2 < 1) {
++        if (sem_post(semaphore2) < 0) {
++          perror("sem_post(3) error on child");
++          exit(EXIT_FAILURE);
++          break;
++        }
++        value_err2 = sem_getvalue(semaphore2, &sem_value2);
++      }
++      if (value_err2 != 0) {
++        perror("sem_getvalue(3) failed on child");
++        exit(EXIT_FAILURE);
++      }
++    }
++  }
++  */
+   nodestats::SetAllEnd(stats);
+   if (stats) {
+     if (stats_collector_) {
+@@ -2272,6 +2379,71 @@ bool ExecutorState::NodeDone(const Status& s, const Node* node,
+   if (s.ok()) {
+     ScheduleReady(ready, inline_ready);
+   }
++
++  //if (ready_size == 0) {
++  //  std::cout << "---- ---- last node  ::::: " << node->name() << "\n"; 
++  //}
++
++  //bool xtmpy = tensorflow::IsTraining::findNMT(node->type_string());
++  //bool xtmpy = tensorflow::IsTraining::findTrans(node->type_string());
++  bool xtmpy = tensorflow::IsTraining::findInferSet(node->name());
++  //bool xtmpy = tensorflow::IsTraining::findNMTSet(node->name());
++  
++  //string gpu_id = "GPU";
++  //bool need_sched_2 = node->requested_device().find(gpu_id) != std::string::npos;
++  //if (tensorflow::IsTraining::getTr() == false && need_sched_2) {
++  //	  tensorflow::TempXYZ::decrGPUExecCount();
++  //}
++  
++  //auto is_matched_2 = std::mismatch(gpu_id.begin(), gpu_id.end(), node->requested_device().begin());
++  //bool need_sched_2 = is_matched_2.first == gpu_id.end();
++  
++
++  string gpu_infer_id = "GPU";
++  bool is_gpu = node->requested_device().find(gpu_infer_id) != std::string::npos;
++  if (is_gpu) {
++	 const auto p1 = std::chrono::system_clock::now();
++	 unsigned long long int us_en = std::chrono::duration_cast<std::chrono::microseconds>(
++                   p1.time_since_epoch()).count();
++	 std::string name_ts = std::to_string(us_en) + "," + node->name() + "," + node->type_string(); 
++	 tensorflow::IsTraining::addDone(name_ts);
++  }
++/*
++  bool xtmpy_infer_2 = tensorflow::IsTraining::findNMTSet(node->name());
++
++      if (tensorflow::IsTraining::getTr() == false && xtmpy) {
++      //if (tensorflow::IsTraining::getTr() == false && need_sched_infer) {
++      //if (tensorflow::IsTraining::getTr() == false && need_sched_2) {
++        //tensorflow::IsTraining::addQue();
++        if (!tensorflow::IsTraining::doneInfer()) {
++                std::cout << "queing post failed!!!!!!!! \n";
++        }
++
++      } else if (tensorflow::IsTraining::getTr() == false && xtmpy_infer_2) {
++        if (!tensorflow::IsTraining::queInfer()) {
++                std::cout << "queing post failed!!!!!!!! \n";
++        }
++      }
++ */ 
++  
++  //if (tensorflow::IsTraining::getTr() == false && need_sched_infer) {
++  if (tensorflow::IsTraining::getTr() == false && xtmpy) {
++  //if (tensorflow::IsTraining::getTr() == false && need_sched_2) {
++    tensorflow::TempXYZ::decrGPUExecCount();
++    //parentProcess();
++    //tensorflow::IsTraining::addDone();
++    //std::cout << "deque ::: " << node->name() << "\n";
++    /*if (tensorflow::TempXYZ::gpuExecCount < 1) {
++      //std::cout << "---noothing queued!!!! :::::   " << tensorflow::TempXYZ::gpuExecCount << "\n";
++      if (!tensorflow::IsTraining::doneInfer()) {
++                std::cout << "done post failed!!!!!!!! \n";
++        }
++      // todo(ubaid): add sema post call for done sema mutex istr
++      
++    }*/
++  }
++
++
+   return completed;
+ }
+ 
+@@ -2770,6 +2942,225 @@ void ExecutorState::FrameState::ActivateNodes(const NodeItem* item,
+       if (dst_item->is_control_trigger) dst_dead = false;
+       ready->emplace_back(dst_item->node, this, iter, dst_dead);
+       iter_state->outstanding_ops++;
++
++      //bool xtmpy = tensorflow::IsTraining::findNMT(dst_item->node->type_string());
++      //bool xtmpy = tensorflow::IsTraining::findRNNLM(dst_item->node->type_string());
++      //bool xtmpy = tensorflow::IsTraining::findTrans(dst_item->node->type_string());
++      bool xtmpy = tensorflow::IsTraining::findTrSet(dst_item->node->name());
++      /*if (dst_item->node->requested_device().size() < 2 && dst_item->node->assigned_device_name().size() < 2) {
++        std::cout << "requested device ::: " << dst_item->node->requested_device() << "\n";
++        std::cout << "assigned device :::: " << dst_item->node->assigned_device_name() << "\n";
++        std::cout << "--------------------------\n";
++      }*/
++      //auto xtmpy = std::find(vec_op_types.begin(), vec_op_types.end(), dst_item->node->type_string()) != vec_op_types.end();
++
++      string gpu_2_id = "GPU:";
++      //bool need_sched = dst_item->node->requested_device().find(gpu_2_id) != std::string::npos;
++      bool need_sched = dst_item->node->assigned_device_name().find(gpu_2_id) != std::string::npos;
++      
++      string gpu_3_id = "GPU:0";
++      //bool need_sched = dst_item->node->requested_device().find(gpu_2_id) != std::string::npos;
++      bool need_sched_3 = dst_item->node->assigned_device_name().find(gpu_3_id) != std::string::npos;
++      string gpu_4_id = "GPU:1";
++      //bool need_sched = dst_item->node->requested_device().find(gpu_2_id) != std::string::npos;
++      bool need_sched_4 = dst_item->node->assigned_device_name().find(gpu_4_id) != std::string::npos;
++      //bool need_sched = true;
++      //get_assigned_device_name
++      //auto is_matched = std::mismatch(gpu_2_id.begin(), gpu_2_id.end(), dst_item->node->requested_device().begin());
++      //bool need_sched = is_matched.first == gpu_2_id.end();
++      //std::cout << "debug logs : " << tensorflow::IsTraining::getTr() << "  :  " << dst_item->node->name() << "   :   " << xtmpy << "   :    " << dst_item->node->requested_device() << "\n";
++
++      if (tensorflow::IsTraining::getTr() == true && xtmpy && need_sched) {
++      		std::cout << "tr op name : " << dst_item->node->name() << "   ++++++++ shared mem hello here !!! \n";
++	      int cur_op_dur = IsTraining::getTrDurMicroSec(dst_item->node->name());
++	      if (!tensorflow::IsTraining::findTrSelSet(dst_item->node->name())) {
++	        cur_op_dur = -1;
++	      }
++	      if (need_sched_3) {
++              ShmSched::waitForGPU(cur_op_dur);
++	      } else if (need_sched_4) {
++	        ShmSched2::waitForGPU(cur_op_dur);
++	      }
++      }
++
++      /*if (tensorflow::IsTraining::getTr() == true && xtmpy && need_sched) {
++	      sem_t *semaphore = sem_open("/semaphore_scheduler", O_RDWR);
++	      sem_t *semaphore_tmp = sem_open("/semaphore_tmp", O_RDWR);
++	  while (true) {
++          //std::cout << "waiting on tmp sema in done\n";
++          if (sem_wait(semaphore_tmp) < 0) {
++                 perror("sem_wait(3) failed on child");
++                 exit(EXIT_FAILURE);
++          }
++
++      if (semaphore == SEM_FAILED) {
++        perror("sem_open(3) failed");
++        exit(EXIT_FAILURE);
++      }
++      int sem_value;
++      int value_err = sem_getvalue(semaphore, &sem_value);
++
++      //std::cout << sem_value << "    *****  "  << dst_item->node->name() << "--- --- ---- --- found training heavy op !!!!\n";
++
++      if (sem_post(semaphore_tmp) < 0) {
++              perror("sem_post(3) error on tmp sema");
++              exit(EXIT_FAILURE);
++      }
++
++      if (sem_value > 0) {
++        break;
++      }
++      //else {
++      //break;
++      //}
++      	//std::cout << sem_value << "    *****  "  << dst_item->node->name() << "--- --- ---- --- found training heavy op !!!!\n";
++      //}
++      //std::this_thread::sleep_for(std::chrono::microseconds(200));
++
++
++
++
++	  }
++      }*/
++
++/*	  
++     if (tensorflow::IsTraining::getTr() == true && xtmpy && need_sched) {    
++	      //std::cout << dst_item->node->name() << "--- --- ---- --- found training heavy op !!!!\n";
++
++
++      //if (tensorflow::IsTraining::getTr() == true && need_sched) {
++
++	//if (dst_item->node->requested_device().size() < 5) {
++	//	std::cout << "missed!!!! \n";
++	//}
++	
++	//      if (dst_item->node->requested_device().size() < 2 && dst_item->node->assigned_device_name().size() < 2) {
++        //std::cout << "requested device ::: " << dst_item->node->requested_device() << "\n";
++        //std::cout << "assigned device :::: " << dst_item->node->assigned_device_name() << "\n";
++        //std::cout << "--------------------------\n";
++     // }
++        //std::this_thread::sleep_for(std::chrono::microseconds(4000));
++        tensorflow::TempXYZ::mu_gpu_exec_count.lock();	
++        sem_t *semaphore_t = sem_open("/semaphore_scheduler", O_RDWR);
++        if (semaphore_t == SEM_FAILED) {
++          perror("sem_open(3) failed");
++          exit(EXIT_FAILURE);
++        }
++        int sem_value;
++        int value_err;
++	value_err = sem_getvalue(semaphore_t, &sem_value);
++	//if (sem_value > 0) {
++	//
++	//}
++        while (true) {
++          value_err = sem_getvalue(semaphore_t, &sem_value);
++          if (sem_value > 0) {
++            break;
++          }
++	  //std::this_thread::sleep_for(std::chrono::microseconds(200));
++	  //std::cout << "here for waht ??!?!???!!!???!!\n";
++	  
++          sem_t *semaphore_t2 = sem_open("/semaphore_scheduler_2", O_RDWR);
++          if (semaphore_t2 == SEM_FAILED) {
++            perror("sem_open(3) failed");
++            exit(EXIT_FAILURE);
++          }
++          if (sem_wait(semaphore_t2) < 0) {
++            perror("sem_wait(3) failed on child");
++            exit(EXIT_FAILURE);
++          }
++
++          if (sem_post(semaphore_t2) < 0) {
++            perror("sem_post(3) error on child");
++            exit(EXIT_FAILURE);
++          }
++        }
++	tensorflow::TempXYZ::mu_gpu_exec_count.unlock();
++        //std::this_thread::sleep_for(std::chrono::microseconds(100));
++
++
++	tensorflow::TempXYZ::mu_gpu_exec_count.lock();
++        sem_t *semaphore_t_2 = sem_open("/semaphore_scheduler", O_RDWR);
++        if (semaphore_t_2 == SEM_FAILED) {
++          perror("sem_open(3) failed");
++          exit(EXIT_FAILURE);
++        }
++        value_err = sem_getvalue(semaphore_t_2, &sem_value);
++        //if (sem_value > 0) {
++        //
++        //}
++        while (true) {
++          value_err = sem_getvalue(semaphore_t_2, &sem_value);
++          if (sem_value > 0) {
++            break;
++          }
++          //std::this_thread::sleep_for(std::chrono::microseconds(200));
++          //std::cout << "here for waht ??!?!???!!!???!!\n";
++
++          sem_t *semaphore_t2_2 = sem_open("/semaphore_scheduler_2", O_RDWR);
++          if (semaphore_t2_2 == SEM_FAILED) {
++            perror("sem_open(3) failed");
++            exit(EXIT_FAILURE);
++          }
++          if (sem_wait(semaphore_t2_2) < 0) {
++            perror("sem_wait(3) failed on child");
++            exit(EXIT_FAILURE);
++          }
++
++          if (sem_post(semaphore_t2_2) < 0) {
++            perror("sem_post(3) error on child");
++            exit(EXIT_FAILURE);
++          }
++        }
++        tensorflow::TempXYZ::mu_gpu_exec_count.unlock();
++
++      }*/
++
++      //string gpu_id = "GPU";
++      //bool need_sched_2 = dst_item->node->requested_device().find(gpu_id) != std::string::npos;
++      //auto is_matched_2 = std::mismatch(gpu_id.begin(), gpu_id.end(), dst_item->node->requested_device().begin());
++      //bool need_sched_2 = is_matched_2.first == gpu_id.end();
++      
++      //bool xtmpy_infer = tensorflow::IsTraining::findNMT(dst_item->node->type_string());
++      //bool xtmpy_infer = tensorflow::IsTraining::findTrans(dst_item->node->type_string());
++      bool xtmpy_infer = tensorflow::IsTraining::findInferSet(dst_item->node->name());
++      //bool xtmpy_infer = tensorflow::IsTraining::findNMTSet(dst_item->node->name());
++
++      //bool need_sched_2 = dst_item->node->requested_device().find(gpu_id) != std::string::npos;
++      //if (tensorflow::IsTraining::getTr() == false && need_sched_2) {
++      //    tensorflow::TempXYZ::incrGPUExecCount();
++      //}
++      //
++      string gpu_infer_id = "GPU";
++      bool is_gpu = dst_item->node->requested_device().find(gpu_infer_id) != std::string::npos;
++      if (is_gpu) {
++	const auto p1 = std::chrono::system_clock::now();
++         unsigned long long int us_en = std::chrono::duration_cast<std::chrono::microseconds>(
++                   p1.time_since_epoch()).count();
++         std::string name_ts = std::to_string(us_en) + "," + dst_item->node->name() + "," + dst_item->node->type_string() + "," + dst_item->node->requested_device() + "," + dst_item->node->requested_device() + "," + dst_item->node->assigned_device_name();
++ 	 tensorflow::IsTraining::addQue(name_ts);
++      }
++      bool need_sched_infer = dst_item->node->requested_device().find(gpu_infer_id) != std::string::npos;
++
++      if (tensorflow::IsTraining::getTr() == false && xtmpy_infer) {
++      //if (tensorflow::IsTraining::getTr() == false && need_sched_infer) {
++      //if (tensorflow::IsTraining::getTr() == false && need_sched_2) {
++        tensorflow::TempXYZ::incrGPUExecCount();
++	//tensorflow::IsTraining::addQue();
++
++	//std::cout << "enque ::::: " << dst_item->node->name() << "\n";
++
++	/*if (tensorflow::TempXYZ::gpuExecCount == 1) {
++	
++	//std::cout << "queued something!!! :::   " << tensorflow::TempXYZ::gpuExecCount << "\n";
++        if (!tensorflow::IsTraining::queInfer()) {
++		std::cout << "queing post failed!!!!!!!! \n";
++	}
++	// todo(ubaid): add sema post call for que sema mutex istr
++
++	}*/
++	
++      }
+     }
+   }
+ }
